@@ -5,6 +5,7 @@ mod common;
 use common::{module, section};
 use scan_core::limits::{MAX_CUSTOM_SECTIONS, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, parse::parse, scan};
+use sha2::{Digest, Sha256};
 
 fn codes(bytes: &[u8]) -> Vec<&'static str> {
     scan(bytes, &KnownBadHashes::default())
@@ -356,4 +357,291 @@ fn test_unsupported_wasm_version() {
             "version {version:#x} via scan",
         );
     }
+}
+// ---- parse and indicator contract tests ----
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in Sha256::digest(bytes).iter() {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+#[test]
+fn test_trailing_garbage_rejected() {
+    let valid = module(&[("l", "6")], &["f"], &[SPEC]);
+    let cases: &[&[u8]] = &[
+        b"\x00",
+        b"\xde\xad\xbe\xef",
+        b"trailing garbage after the last valid section",
+    ];
+    for garbage in cases {
+        let mut bytes = valid.clone();
+        bytes.extend_from_slice(garbage);
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()),
+            Err(ScanError::Invalid),
+            "trailing {garbage:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_no_imports_no_exports_wasm() {
+    // Type () -> (), one internal function, one empty body; no import or export section.
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut bytes);
+    section(3, vec![1, 0], &mut bytes);
+    section(10, vec![1, 2, 0, 0x0b], &mut bytes);
+
+    let r = scan(&bytes, &KnownBadHashes::default()).expect("valid module must scan");
+    let codes: Vec<&str> = r.indicators.iter().map(|i| i.code).collect();
+    assert_eq!(codes, ["S-NO-SPEC"]);
+    assert!(r.indicators.iter().all(|i| i.informational));
+    assert_eq!(
+        r.not_checked,
+        [
+            "NC-AUTH-CHECKS",
+            "NC-RUNTIME-BEHAVIOR",
+            "NC-SDK-VERSION",
+            "NC-SEP41-CONFORMANCE",
+            "NC-SOURCE-CODE",
+            "NC-UPGRADE-AUTHORITY",
+        ]
+    );
+    assert!(!r.claimed_meta.spec_present);
+    assert_eq!(r.claimed_meta.protocol_version, None);
+}
+
+#[test]
+fn test_known_bad_hash_matching() {
+    let bytes = module(&[("l", "6")], &["f"], &[("probe", b"a")]);
+    let digest = sha256_hex(&bytes);
+    let list = KnownBadHashes::parse(&digest).expect("valid lowercase hex hash");
+
+    let r = scan(&bytes, &list).unwrap();
+    assert_eq!(r.wasm_sha256, digest);
+    let known_bad: Vec<_> = r
+        .indicators
+        .iter()
+        .filter(|i| i.code == "S-KNOWN-BAD-HASH")
+        .collect();
+    assert_eq!(known_bad.len(), 1);
+    assert!(!known_bad[0].informational);
+
+    // Same module with one payload byte flipped: valid WASM, different SHA-256.
+    let mutated = module(&[("l", "6")], &["f"], &[("probe", b"b")]);
+    assert_eq!(bytes.len(), mutated.len());
+    let diffs = bytes.iter().zip(&mutated).filter(|(a, b)| a != b).count();
+    assert_eq!(diffs, 1);
+    assert_ne!(sha256_hex(&mutated), digest);
+
+    let r = scan(&mutated, &list).unwrap();
+    assert!(
+        r.indicators.iter().all(|i| i.code != "S-KNOWN-BAD-HASH"),
+        "a 1-byte mutation must not match the known-bad hash"
+    );
+}
+
+fn xdr_string(s: &str, out: &mut Vec<u8>) {
+    out.extend((s.len() as u32).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.extend(std::iter::repeat_n(0u8, (4 - s.len() % 4) % 4));
+}
+
+/// One `SCSpecFunctionV0` entry with no inputs and no outputs.
+fn spec_function(name: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(0u32.to_be_bytes()); // SC_SPEC_ENTRY_FUNCTION_V0
+    xdr_string("", &mut b); // doc
+    xdr_string(name, &mut b);
+    b.extend(0u32.to_be_bytes()); // no inputs
+    b.extend(0u32.to_be_bytes()); // no outputs
+    b
+}
+
+fn blocked_terms() -> Vec<String> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../intel-schemas/blocklist.yaml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let mut terms = Vec::new();
+    let mut in_terms = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "terms:" {
+            in_terms = true;
+            continue;
+        }
+        if in_terms {
+            match trimmed.strip_prefix("- ") {
+                Some(term) => terms.push(term.trim().to_owned()),
+                None => in_terms = false,
+            }
+        }
+    }
+    assert!(!terms.is_empty(), "no terms parsed from {path:?}");
+    terms
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Mirrors Intel's blocklist regex: word-boundary anchored, case-insensitive,
+/// with whitespace/`-`/`_` between words, one optional extra letter and a
+/// simple suffix (`s`, `es`, `ed`, `ly`, `ing`, `er`, `ers`).
+fn contains_blocked_term(text: &str, term: &str) -> bool {
+    const SUFFIXES: [&str; 7] = ["ers", "ing", "es", "ed", "er", "ly", "s"];
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let words: Vec<&str> = term.split_whitespace().collect();
+    let after_boundary = |i: usize| i >= bytes.len() || !is_word_byte(bytes[i]);
+    for start in 0..bytes.len() {
+        if start > 0 && is_word_byte(bytes[start - 1]) {
+            continue;
+        }
+        let mut i = start;
+        let mut ok = true;
+        for (n, word) in words.iter().enumerate() {
+            if n > 0 {
+                let sep = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_whitespace() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                if i == sep {
+                    ok = false;
+                    break;
+                }
+            }
+            if !bytes[i..].starts_with(word.as_bytes()) {
+                ok = false;
+                break;
+            }
+            i += word.len();
+        }
+        if !ok {
+            continue;
+        }
+        let mut bases = vec![i];
+        if i < bytes.len() && bytes[i].is_ascii_lowercase() {
+            bases.push(i + 1);
+        }
+        for base in bases {
+            if after_boundary(base) {
+                return true;
+            }
+            for suffix in SUFFIXES {
+                let end = base + suffix.len();
+                if end <= bytes.len()
+                    && &bytes[base..end] == suffix.as_bytes()
+                    && after_boundary(end)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Matches `/\bsafe\b/i` as written in AGENTS.md §3.1.
+fn contains_safe_word(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("safe") {
+        let start = from + pos;
+        let end = start + 4;
+        let before = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after = end >= bytes.len() || !is_word_byte(bytes[end]);
+        if before && after {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+#[test]
+fn test_indicator_descriptions_pass_blocklist() {
+    let terms = blocked_terms();
+    // Sanity-check the matcher so this test cannot pass vacuously.
+    assert!(contains_blocked_term("a malicious contract", "malicious"));
+    assert!(contains_blocked_term("scammed", "scam"));
+    assert!(contains_blocked_term("tries  to", "tries to"));
+    assert!(!contains_blocked_term("unsafe", "safe"));
+    assert!(contains_safe_word("this is SAFE"));
+    assert!(!contains_safe_word("unsafe"));
+
+    // Fixture 1: import, no-spec, old-sdk and known-bad-hash indicators.
+    let old_claim = env_meta(0, 20, 0);
+    let bytes_a = module(
+        &[("l", "6"), ("l", "3"), ("d", "_")],
+        &["f"],
+        &[(ENVMETA, old_claim.as_slice())],
+    );
+    let sha_a = scan(&bytes_a, &KnownBadHashes::default())
+        .unwrap()
+        .wasm_sha256;
+    let known_bad = KnownBadHashes::parse(&sha_a).unwrap();
+    let report_a = scan(&bytes_a, &known_bad).unwrap();
+
+    // Fixture 2: a token-like spec that does not conform to SEP-41.
+    let spec: Vec<u8> = ["allowance", "approve", "balance"]
+        .iter()
+        .flat_map(|name| spec_function(name))
+        .collect();
+    let report_b = scan(
+        &module(&[], &[], &[("contractspecv0", spec.as_slice())]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+
+    let mut emitted: Vec<&str> = Vec::new();
+    for report in [&report_a, &report_b] {
+        for indicator in &report.indicators {
+            emitted.push(indicator.code);
+            let mut strings = vec![indicator.code.to_owned()];
+            for (key, value) in &indicator.facts {
+                strings.push(key.clone());
+                strings.push(value.clone());
+            }
+            for text in &strings {
+                for term in &terms {
+                    assert!(
+                        !contains_blocked_term(text, term),
+                        "{} emits blocked term {term:?} in {text:?}",
+                        indicator.code
+                    );
+                }
+                assert!(
+                    !contains_safe_word(text),
+                    "{} emits the word \"safe\" in {text:?}",
+                    indicator.code
+                );
+            }
+        }
+    }
+    emitted.sort_unstable();
+    emitted.dedup();
+    assert_eq!(
+        emitted,
+        [
+            "S-CREATES-CONTRACTS",
+            "S-CROSS-CALL",
+            "S-KNOWN-BAD-HASH",
+            "S-NO-SPEC",
+            "S-OLD-SDK",
+            "S-SEP41-DEVIATION",
+            "S-UPGRADEABLE",
+        ]
+    );
 }

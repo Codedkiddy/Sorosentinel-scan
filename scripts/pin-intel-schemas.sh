@@ -10,7 +10,7 @@ set -eu
 TAG="${1:?usage: $0 <tag>}"
 REPO="SoroSentinel/Sorosentinel-intel"
 OUT="$(cd "$(dirname "$0")/.." && pwd)/intel-schemas"
-FILES="schemas/jsonschema/ScanReport.json schemas/jsonschema/common.json"
+FILES="schemas/jsonschema/ScanReport.json schemas/jsonschema/common.json wording/blocklist.yaml"
 
 COMMIT=$(git ls-remote "https://github.com/$REPO" "refs/tags/$TAG^{}" | cut -f1)
 [ -n "$COMMIT" ] || COMMIT=$(git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" | cut -f1)
